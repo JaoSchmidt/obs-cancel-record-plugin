@@ -17,6 +17,7 @@
 #include <QTimer>
 #include <QWidget>
 #include <atomic>
+#include <string>
 
 OBS_DECLARE_MODULE()
 
@@ -28,6 +29,12 @@ const char* obs_module_description(void) {
 }
 
 namespace {
+
+template <typename... Args>
+static void clog(int level, const char* format, Args... args) {
+  const std::string prefixed = std::string("[cancel-recording] ") + format;
+  blog(level, prefixed.c_str(), args...);
+}
 
 QPointer<QPushButton> g_cancelButton;
 std::atomic<bool> g_discardPending{false};
@@ -102,16 +109,15 @@ static void remove_file_with_retry(char* path, char* prevLast,
   if (is_deletable_file(target)) {
     const QString qpath = QString::fromUtf8(target);
     if (QFile::remove(qpath)) {
-      blog(LOG_INFO, "[cancel-recording] discarded recording: %s", target);
+      clog(LOG_INFO, "discarded recording: %s", target);
       bfree(target);
       bfree(prevLast);
       finish_discard();
       return;
     }
-    blog(LOG_WARNING, "[cancel-recording] remove failed, will retry: %s",
-         target);
+    clog(LOG_WARNING, "remove failed, will retry: %s", target);
   } else {
-    blog(LOG_INFO, "[cancel-recording] file not ready yet, retrying");
+    clog(LOG_INFO, "file not ready yet, retrying");
   }
 
   if (attemptsLeft > 0) {
@@ -128,8 +134,8 @@ static void remove_file_with_retry(char* path, char* prevLast,
     return;
   }
 
-  blog(LOG_WARNING,
-       "[cancel-recording] failed to delete recording (no "
+  clog(LOG_WARNING,
+       "failed to delete recording (no "
        "finalized file found)");
   bfree(target);
   bfree(prevLast);
@@ -149,7 +155,7 @@ void discard_last_recording() {
     bfree(last);
   }
 
-  blog(LOG_INFO, "[cancel-recording] discarding cancelled recording");
+  clog(LOG_INFO, "discarding cancelled recording");
   remove_file_with_retry(target, prevLast, 40);
 }
 
@@ -161,7 +167,7 @@ void on_cancel_clicked() {
   set_prev_last_path(last);
   bfree(last);
 
-  blog(LOG_INFO, "[cancel-recording] cancel requested, stopping recording");
+  clog(LOG_INFO, "cancel requested, stopping recording");
   if (g_cancelButton) g_cancelButton->setEnabled(false);
   obs_frontend_recording_stop();
 }
@@ -176,8 +182,7 @@ void frontend_event(enum obs_frontend_event event, void*) {
     case OBS_FRONTEND_EVENT_RECORDING_STOPPED:
       post_to_ui([] {
         const bool pending = g_discardPending.load();
-        blog(LOG_INFO,
-             "[cancel-recording] recording stopped (discard_pending=%s)",
+        clog(LOG_INFO, "recording stopped (discard_pending=%s)",
              pending ? "true" : "false");
         if (pending) {
           discard_last_recording();
@@ -254,14 +259,14 @@ void create_button(void*) {
 
   auto* pauseButton = main->findChild<QPushButton*>("pauseRecordButton");
   if (!pauseButton) {
-    blog(LOG_WARNING, "[cancel-recording] pauseRecordButton not found");
+    clog(LOG_WARNING, "pauseRecordButton not found");
     return;
   }
 
   auto* layout = find_button_layout(pauseButton, pauseButton);
   if (!layout) {
-    blog(LOG_WARNING,
-         "[cancel-recording] controls layout not found (pause parent=%s "
+    clog(LOG_WARNING,
+         "controls layout not found (pause parent=%s "
          "layout=%s)",
          pauseButton->parentWidget()
              ? pauseButton->parentWidget()->metaObject()->className()
@@ -275,7 +280,7 @@ void create_button(void*) {
   if (main->findChild<QPushButton*>("cancelRecordButton")) return;
 
   auto* btn = new QPushButton(pauseButton->parentWidget());
-  btn->setText(QStringLiteral("X"));
+  btn->setText(QStringLiteral("x"));
   btn->setObjectName(QStringLiteral("cancelRecordButton"));
   btn->setToolTip(QStringLiteral("Cancel recording (discard)"));
   btn->setVisible(false);
@@ -283,25 +288,27 @@ void create_button(void*) {
 
   const int h = pauseButton->sizeHint().height();
   const int w = pauseButton->sizeHint().width();
-  const int dim = h > 0 ? h : 0;
+  const int dim = h > 0 ? h : 34;
   btn->setFixedSize(w > 0 ? w : dim, dim);
-  btn->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+  btn->setSizePolicy(QSizePolicy::Preferred,
+                     pauseButton->sizePolicy().verticalPolicy());
   btn->setStyleSheet(
       QStringLiteral("QPushButton#cancelRecordButton { padding: 0px; margin: "
                      "0px; font-weight: bold; text-align: center; }"));
 
   int index = layout->indexOf(pauseButton);
-  if (index >= 0)
+  if (index >= 0) {
     layout->insertWidget(index + 1, btn);
-  else
+    layout->setAlignment(btn, Qt::AlignTop);
+  } else {
     layout->addWidget(btn);
+  }
 
   QObject::connect(btn, &QPushButton::clicked, [] { on_cancel_clicked(); });
 
   g_cancelButton = btn;
   update_button_state();
-  blog(LOG_INFO,
-       "[cancel-recording] cancel button inserted after pauseRecordButton");
+  clog(LOG_INFO, "cancel button inserted after pauseRecordButton");
 }
 
 void destroy_button(void*) {
@@ -317,7 +324,7 @@ void destroy_button(void*) {
 bool obs_module_load(void) {
   obs_frontend_add_event_callback(frontend_event, nullptr);
   obs_queue_task(OBS_TASK_UI, create_button, nullptr, false);
-  blog(LOG_INFO, "[cancel-recording] loaded");
+  clog(LOG_INFO, "loaded");
   return true;
 }
 
@@ -325,5 +332,5 @@ void obs_module_unload(void) {
   obs_frontend_remove_event_callback(frontend_event, nullptr);
   obs_queue_task(OBS_TASK_UI, destroy_button, nullptr, false);
   clear_pending();
-  blog(LOG_INFO, "[cancel-recording] unloaded");
+  clog(LOG_INFO, "unloaded");
 }
