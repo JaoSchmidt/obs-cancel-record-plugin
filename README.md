@@ -35,6 +35,7 @@ Then restart OBS Studio.
 ## Notes / caveats
 
 - Discard is **permanent deletion** of the recording file (not recycle bin), same as the reference "delete last recording" approach.
-- The file is removed after OBS finishes stopping/finalizing the recording (a short retry window handles finalization delay).
+- On Linux, clicking **X** kills OBS's `obs-ffmpeg-mux` child and force-stops the recording output, dropping buffered encoder data so no recording file is ever finalized or saved to disk.
+- **Windows warning:** This Linux-only approach relies on `/proc` and POSIX signals, so the plugin does **not** delete recordings on Windows.
 - The button is injected into the main controls dock by locating the built-in `pauseRecordButton`; if OBS changes that layout/object name, the plugin logs a warning and skips injection.
 - Reference for the stop+delete flow: `delete_last_recording.lua` (OBS forum "Delete Last Recording" script).

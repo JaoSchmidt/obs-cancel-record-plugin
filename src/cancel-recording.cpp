@@ -1,14 +1,9 @@
 #include <obs-frontend-api.h>
 #include <obs-module.h>
-#include <pthread.h>
 #include <util/bmem.h>
-#include <util/platform.h>
-#include <util/threading.h>
 
 #include <QBoxLayout>
 #include <QCoreApplication>
-#include <QFile>
-#include <QFileInfo>
 #include <QLayout>
 #include <QLayoutItem>
 #include <QMainWindow>
@@ -17,7 +12,13 @@
 #include <QTimer>
 #include <QWidget>
 #include <atomic>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <dirent.h>
+#include <signal.h>
 #include <string>
+#include <unistd.h>
 
 OBS_DECLARE_MODULE()
 
@@ -38,30 +39,8 @@ static void clog(int level, const char* format, Args... args) {
 
 QPointer<QPushButton> g_cancelButton;
 std::atomic<bool> g_discardPending{false};
-std::atomic<bool> g_deleting{false};
-char* g_prevLastPath = nullptr;
-pthread_mutex_t g_pathMutex = PTHREAD_MUTEX_INITIALIZER;
 
-void set_prev_last_path(const char* path) {
-  pthread_mutex_lock(&g_pathMutex);
-  bfree(g_prevLastPath);
-  g_prevLastPath = path ? bstrdup(path) : nullptr;
-  pthread_mutex_unlock(&g_pathMutex);
-}
-
-char* take_prev_last_path() {
-  pthread_mutex_lock(&g_pathMutex);
-  char* path = g_prevLastPath;
-  g_prevLastPath = nullptr;
-  pthread_mutex_unlock(&g_pathMutex);
-  return path;
-}
-
-void clear_pending() {
-  g_discardPending.store(false);
-  g_deleting.store(false);
-  set_prev_last_path(nullptr);
-}
+void clear_pending() { g_discardPending.store(false); }
 
 void post_to_ui(void (*fn)()) {
   QObject* ctx = g_cancelButton
@@ -80,96 +59,90 @@ void update_button_state() {
   g_cancelButton->setEnabled(active && !g_discardPending.load());
 }
 
-static void finish_discard() {
-  g_discardPending.store(false);
-  g_deleting.store(false);
-}
+static bool kill_muxer_child(const char* path) {
+  DIR* dir = opendir("/proc");
+  if (!dir) return false;
+  const pid_t self = getpid();
+  bool killed = false;
+  while (dirent* entry = readdir(dir)) {
+    const pid_t pid = atoi(entry->d_name);
+    if (pid <= 0 || pid == self) continue;
 
-static bool is_deletable_file(const char* path) {
-  if (!path || !*path) return false;
-  QFileInfo fi(QString::fromUtf8(path));
-  return fi.exists() && fi.isFile();
-}
+    char pathBuf[96];
+    snprintf(pathBuf, sizeof(pathBuf), "/proc/%d/status", pid);
+    FILE* status = fopen(pathBuf, "r");
+    if (!status) continue;
+    pid_t ppid = -1;
+    char line[256];
+    while (fgets(line, sizeof(line), status)) {
+      if (strncmp(line, "PPid:", 5) == 0) {
+        ppid = atoi(line + 5);
+        break;
+      }
+    }
+    fclose(status);
+    if (ppid != self) continue;
 
-static void remove_file_with_retry(char* path, char* prevLast,
-                                   int attemptsLeft) {
-  char* target = path;
+    snprintf(pathBuf, sizeof(pathBuf), "/proc/%d/cmdline", pid);
+    FILE* cmdline = fopen(pathBuf, "rb");
+    if (!cmdline) continue;
+    char args[4096];
+    const size_t n = fread(args, 1, sizeof(args) - 1, cmdline);
+    args[n] = '\0';
+    fclose(cmdline);
 
-  if (!is_deletable_file(target)) {
-    char* last = obs_frontend_get_last_recording();
-    const bool changed = !prevLast || !last || strcmp(prevLast, last) != 0;
-    if (is_deletable_file(last) && changed) {
-      bfree(target);
-      target = last;
-    } else {
-      bfree(last);
+    bool isMuxer = false;
+    bool matchesPath = false;
+    for (size_t i = 0; i < n;) {
+      const char* arg = args + i;
+      if (!isMuxer && strstr(arg, "obs-ffmpeg-mux")) isMuxer = true;
+      if (strcmp(arg, path) == 0) matchesPath = true;
+      i += strlen(arg) + 1;
+    }
+    if (isMuxer && matchesPath) {
+      if (kill(pid, SIGKILL) == 0) {
+        clog(LOG_INFO, "killed ffmpeg-mux child %d for %s", pid, path);
+        killed = true;
+      } else {
+        clog(LOG_WARNING, "failed to kill ffmpeg-mux child %d", pid);
+      }
     }
   }
-
-  if (is_deletable_file(target)) {
-    const QString qpath = QString::fromUtf8(target);
-    if (QFile::remove(qpath)) {
-      clog(LOG_INFO, "discarded recording: %s", target);
-      bfree(target);
-      bfree(prevLast);
-      finish_discard();
-      return;
-    }
-    clog(LOG_WARNING, "remove failed, will retry: %s", target);
-  } else {
-    clog(LOG_INFO, "file not ready yet, retrying");
-  }
-
-  if (attemptsLeft > 0) {
-    QObject* ctx = QCoreApplication::instance();
-    auto retry = [target, prevLast, attemptsLeft]() {
-      remove_file_with_retry(target, prevLast, attemptsLeft - 1);
-    };
-    if (ctx)
-      QTimer::singleShot(250, ctx, retry);
-    else {
-      os_sleep_ms(250);
-      retry();
-    }
-    return;
-  }
-
-  clog(LOG_WARNING,
-       "failed to delete recording (no "
-       "finalized file found)");
-  bfree(target);
-  bfree(prevLast);
-  finish_discard();
-}
-
-void discard_last_recording() {
-  if (g_deleting.exchange(true)) return;
-
-  char* prevLast = take_prev_last_path();
-  char* last = obs_frontend_get_last_recording();
-  char* target = nullptr;
-  if (is_deletable_file(last)) {
-    target = last;
-    last = nullptr;
-  } else {
-    bfree(last);
-  }
-
-  clog(LOG_INFO, "discarding cancelled recording");
-  remove_file_with_retry(target, prevLast, 40);
+  closedir(dir);
+  return killed;
 }
 
 void on_cancel_clicked() {
   if (!obs_frontend_recording_active()) return;
   if (g_discardPending.exchange(true)) return;
 
-  char* last = obs_frontend_get_last_recording();
-  set_prev_last_path(last);
-  bfree(last);
-
   clog(LOG_INFO, "cancel requested, stopping recording");
   if (g_cancelButton) g_cancelButton->setEnabled(false);
+
+  obs_output_t* out = obs_frontend_get_recording_output();
+  obs_data_t* settings = out ? obs_output_get_settings(out) : nullptr;
+  const char* path = settings ? obs_data_get_string(settings, "path") : nullptr;
+  char* last = obs_frontend_get_last_recording();
+  const char* target = (path && *path) ? path : last;
+  if (target) {
+    if (!kill_muxer_child(target))
+      clog(LOG_WARNING, "ffmpeg-mux child not found for %s", target);
+  } else {
+    clog(LOG_WARNING, "no recording file found to delete");
+  }
+  bfree(last);
+  obs_data_release(settings);
+  obs_output_release(out);
+
   obs_frontend_recording_stop();
+
+  obs_output_t* activeOut = obs_frontend_get_recording_output();
+  if (obs_output_active(activeOut)) {
+    obs_output_force_stop(activeOut);
+    obs_output_end_data_capture(activeOut);
+    clog(LOG_INFO, "force-ended data capture for canceled recording");
+  }
+  obs_output_release(activeOut);
 }
 
 void frontend_event(enum obs_frontend_event event, void*) {
@@ -180,18 +153,6 @@ void frontend_event(enum obs_frontend_event event, void*) {
       post_to_ui([] { update_button_state(); });
       break;
     case OBS_FRONTEND_EVENT_RECORDING_STOPPED:
-      post_to_ui([] {
-        const bool pending = g_discardPending.load();
-        clog(LOG_INFO, "recording stopped (discard_pending=%s)",
-             pending ? "true" : "false");
-        if (pending) {
-          discard_last_recording();
-        } else {
-          clear_pending();
-        }
-        update_button_state();
-      });
-      break;
     case OBS_FRONTEND_EVENT_EXIT:
     case OBS_FRONTEND_EVENT_SCRIPTING_SHUTDOWN:
       post_to_ui([] {
