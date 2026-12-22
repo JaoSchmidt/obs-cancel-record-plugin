@@ -27,7 +27,7 @@ Copy the module into your OBS user plugins directory:
 
 ```sh
 mkdir -p ~/.config/obs-studio/plugins/cancel-recording/bin/64bit
-cp build/cancel-recording.so ~/.config/obs-studio/plugins/cancel-recording/bin/64bit/
+cp target/cancel-recording.so ~/.config/obs-studio/plugins/cancel-recording/bin/64bit/
 ```
 
 Then restart OBS Studio.
